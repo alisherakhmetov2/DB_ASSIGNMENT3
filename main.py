@@ -72,54 +72,26 @@ def update_user(user_id: int, data: dict = Body(...), db: Session = Depends(get_
     if not u:
         raise HTTPException(status_code=404, detail="User not found")
 
-    has_author = "author" in data
-    a_data = data.pop("author", None)
-    has_reviewer = "reviewer" in data
-    r_data = data.pop("reviewer", None)
+    if "author" in data:
+        a_data = data.pop("author")
+        db.query(models.Author).filter_by(author_id=user_id).delete()
+        if a_data:
+            areas = a_data.pop("areas", [])
+            db.add(models.Author(author_id=user_id, **a_data))
+            for a in areas:
+                db.add(models.AuthorResearchArea(author_id=user_id, area_label=a))
+
+    if "reviewer" in data:
+        r_data = data.pop("reviewer")
+        db.query(models.Reviewer).filter_by(reviewer_id=user_id).delete()
+        if r_data:
+            areas = r_data.pop("areas", [])
+            db.add(models.Reviewer(reviewer_id=user_id, **r_data))
+            for a in areas:
+                db.add(models.ReviewerExpertise(reviewer_id=user_id, area_label=a))
 
     for k, v in data.items():
         setattr(u, k, v)
-
-    if has_author:
-        existing_author = db.query(models.Author).filter_by(author_id=user_id).first()
-        if a_data is None:
-            if existing_author:
-                db.query(models.AuthorResearchArea).filter_by(author_id=user_id).delete()
-                db.delete(existing_author)
-        else:
-            has_areas = "areas" in a_data
-            areas = a_data.pop("areas", [])
-            if existing_author:
-                for k, v in a_data.items():
-                    setattr(existing_author, k, v)
-            else:
-                db.add(models.Author(author_id=user_id, **a_data))
-                db.flush()
-            if has_areas:
-                db.query(models.AuthorResearchArea).filter_by(author_id=user_id).delete()
-                for a in areas:
-                    db.add(models.AuthorResearchArea(author_id=user_id, area_label=a))
-
-    if has_reviewer:
-        existing_reviewer = db.query(models.Reviewer).filter_by(reviewer_id=user_id).first()
-        if r_data is None:
-            if existing_reviewer:
-                db.query(models.ReviewerExpertise).filter_by(reviewer_id=user_id).delete()
-                db.delete(existing_reviewer)
-        else:
-            has_areas = "areas" in r_data
-            areas = r_data.pop("areas", [])
-            if existing_reviewer:
-                for k, v in r_data.items():
-                    setattr(existing_reviewer, k, v)
-            else:
-                db.add(models.Reviewer(reviewer_id=user_id, **r_data))
-                db.flush()
-            if has_areas:
-                db.query(models.ReviewerExpertise).filter_by(reviewer_id=user_id).delete()
-                for a in areas:
-                    db.add(models.ReviewerExpertise(reviewer_id=user_id, area_label=a))
-
     return save(db, u)
 
 @app.delete("/users/{user_id}")
@@ -127,6 +99,8 @@ def delete_user(user_id: int, db: Session = Depends(get_db)):
     u = db.query(models.AppUser).filter_by(user_id=user_id).first()
     if not u:
         raise HTTPException(status_code=404, detail="User not found")
+    db.query(models.Author).filter_by(author_id=user_id).delete()
+    db.query(models.Reviewer).filter_by(reviewer_id=user_id).delete()
     db.delete(u)
     save(db)
     return {"deleted": user_id}
@@ -158,10 +132,8 @@ def update_paper(paper_id: int, data: dict = Body(...), db: Session = Depends(ge
     if not p:
         raise HTTPException(status_code=404, detail="Paper not found")
 
-    has_authors = "authors" in data
-    authors = data.pop("authors", [])
-    has_keywords = "keywords" in data
-    keywords = data.pop("keywords", [])
+    authors = data.pop("authors", None)
+    keywords = data.pop("keywords", None)
     v = data.pop("version", None)
 
     nw_status = data.get("status", p.status)
@@ -169,24 +141,15 @@ def update_paper(paper_id: int, data: dict = Body(...), db: Session = Depends(ge
     nw_session = data["session_id"] if "session_id" in data else (None if nw_status != "accepted" else p.session_id)
     check_session(db, nw_status, nw_track, nw_session)
 
-    if has_authors:
-        existing_reviewer_ids = {
-            r.reviewer_id for r in db.query(models.Review).filter_by(paper_id=paper_id).all()
-        }
-        for au in authors:
-            if au["author_id"] in existing_reviewer_ids:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Cannot assign a reviewer of this paper as an author"
-                )
+    if authors is not None:
         db.query(models.PaperAuthor).filter_by(paper_id=paper_id).delete()
-        db.flush()
         for au in authors:
+            if db.query(models.Review).filter_by(paper_id=paper_id, reviewer_id=au["author_id"]).first():
+                raise HTTPException(status_code=400, detail="Reviewer cannot be an author of this paper")
             db.add(models.PaperAuthor(paper_id=paper_id, **au))
 
-    if has_keywords:
+    if keywords is not None:
         db.query(models.PaperKeyword).filter_by(paper_id=paper_id).delete()
-        db.flush()
         for kw in keywords:
             db.add(models.PaperKeyword(paper_id=paper_id, keyword=kw))
 
@@ -223,9 +186,7 @@ def update_review(review_id: int, data: dict = Body(...), db: Session = Depends(
     r = db.query(models.Review).filter_by(review_id=review_id).first()
     if not r:
         raise HTTPException(status_code=404, detail="Review not found")
-    nw_paper_id = data.get("paper_id", r.paper_id)
-    nw_reviewer_id = data.get("reviewer_id", r.reviewer_id)
-    check_self_review(db, nw_paper_id, nw_reviewer_id)
+    check_self_review(db, data.get("paper_id", r.paper_id), data.get("reviewer_id", r.reviewer_id))
     for k, v in data.items():
         setattr(r, k, v)
     return save(db, r)
@@ -254,17 +215,11 @@ def update_session(session_id: int, data: dict = Body(...), db: Session = Depend
     s = db.query(models.ConferenceSession).filter_by(session_id=session_id).first()
     if not s:
         raise HTTPException(status_code=404, detail="Session not found")
-
     if "conference_id" in data and data["conference_id"] != s.conference_id:
-        assigned_papers = db.query(models.Paper).filter_by(session_id=session_id).all()
-        for p in assigned_papers:
+        for p in db.query(models.Paper).filter_by(session_id=session_id).all():
             t = db.query(models.Track).filter_by(track_id=p.track_id).first()
             if not t or t.conference_id != data["conference_id"]:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Cannot change session conference while papers from another conference are assigned"
-                )
-
+                raise HTTPException(status_code=400, detail="Assigned paper belongs to another conference")
     for k, v in data.items():
         setattr(s, k, v)
     return save(db, s)
